@@ -12,3 +12,6 @@ dhl_label/
 retouch.py
 page3_chars.txt
 pdf_text.txt
+KV_*.svg
+*.tmp
+~$*
