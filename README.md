@@ -69,14 +69,24 @@ active" and exits without touching the database.
 | `/ort/blitzer-in-<Ort>-<Land>` | fixed cameras (`#feste`) + top-12 mobile block |
 | `/detail/...` | exact pin (SVG circle, Web-Mercator z=16) + monthly history |
 | `/karte/api/markers` | live feed, cluster markers subdivided recursively |
+| `/karte/api/token` | short-lived `X-Map-Token` that the marker API requires |
+
+Since early December 2026 the marker API is token gated: without the
+`X-Map-Token` header it answers 200 with an empty list (or 429 under load),
+which looks exactly like "there are no live reports". The scraper fetches
+`/karte/api/token` (valid for about two hours), caches it and renews it when the
+server sends `X-Map-Token-Renew` or the token is close to expiring.
 
 The live feed is asked for the same type ids the map itself uses: `0–6` mobile
 speed / red light / tailgating checks, `ts` the semi-stationary trailer,
 `101–117` the stationary cameras. Types 20–29 are hazard markers (accident,
 road works, congestion) and stay out of the trap archive. The marker API
 returns an empty list for a box that is too large, so the ring is swept in
-0.45° × 0.55° tiles; cluster markers are then subdivided until every report has
-its own pin.
+0.45° × 0.55° tiles. A tile with cluster markers is subdivided **once per
+tile**, not once per cluster: the old per-cluster loop re-requested all four
+children for every cluster and turned a 60-request sweep into 180 requests,
+which helped push the API into its rate limit. Every resulting pin is stored
+once.
 
 - A URL is matched to an existing row of the same kind within **15 m** and
   re-keyed instead of duplicated, so a re-listed camera is the same place.
@@ -97,11 +107,14 @@ its own pin.
   or create a duplicate. Rows outside the swept box are not covered and stay
   untouched, and a sweep that would archive more than half of the covered
   cameras at once is treated as broken and changes nothing.
-- Be polite: 0.25 s between requests, and a detail page whose URL is already
-  archived is re-read at most every 3 days (`DETAIL_CACHE_DAYS`) — the pin
-  never moves under the same URL and the month chart only changes at a month
-  boundary. The day-to-day "Messtage" count still comes fresh from the town
-  page every run. This cuts the daily request count by about two thirds.
+- Be polite: 0.25 s between requests; a 429 is waited out for exactly the
+  server's `Retry-After` instead of aborting the sweep, and a failing tile only
+  loses that tile. A detail page whose URL is already archived is re-read at
+  most every 3 days (`DETAIL_CACHE_DAYS`) — the pin never moves under the same
+  URL and the month chart only changes at a month boundary. The day-to-day
+  "Messtage" count still comes fresh from the town page every run. Together
+  with the single-subdivision fix this cut a full run from ~180 map requests to
+  ~60 and from minutes to well under a minute.
 - One failing town no longer kills the run: it is reported and skipped, the
   rest is stored, and the town's archive stays untouched. A network error in
   the live sweep likewise keeps the page scrape. A hard crash writes its

@@ -55,6 +55,7 @@ from pathlib import Path
 
 BASE = "https://www.blitzer.de/karte"
 MARKERS = BASE + "/api/markers"
+TOKEN_URL = BASE + "/api/token"
 DB_PATH = Path(__file__).with_name("hotspots.sqlite3")
 OUT_DIR = Path(__file__).with_name("hotspots_out")
 
@@ -105,24 +106,90 @@ LIVE_HOURS = 6.0               # a feed hit counts as "currently live" this long
 # http
 # --------------------------------------------------------------------------- #
 
-def _request(url, tries=4):
+# Since early December 2026 the map API is token gated: without the short-lived
+# X-Map-Token it answers 200 with an empty list (or 429 when the IP has been
+# asking too often), which looked exactly like "there are no live reports".
+# /api/token hands out {"token": ..., "expires": <epoch seconds>}; the site
+# itself renews it roughly every two hours, so does this scraper.
+_MAP_TOKEN = {"token": "", "expires": 0.0}
+_REQUESTS = 0          # diagnostic counter, printed by run_once
+
+
+def _map_token(force=False):
+    """A valid map token, fetched or cached until shortly before it expires."""
+    now = time.time()
+    if (not force and _MAP_TOKEN["token"]
+            and _MAP_TOKEN["expires"] - 300 > now):
+        return _MAP_TOKEN["token"]
+    req = urllib.request.Request(
+        TOKEN_URL,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": UA,
+            "Referer": BASE + "/",
+            "Accept-Language": "de-DE,de;q=0.9",
+        },
+    )
+    global _REQUESTS
+    _REQUESTS += 1
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        raise RuntimeError(f"map token unavailable ({exc})") from exc
+    token = data.get("token") or ""
+    if not token:
+        raise RuntimeError("map token missing in response")
+    _MAP_TOKEN["token"] = token
+    _MAP_TOKEN["expires"] = float(data.get("expires") or 0)
+    return token
+
+
+def _retry_after(value, default=3.0, cap=120.0):
+    """Seconds to wait after a 429; the server sends Retry-After."""
+    try:
+        wait = float(str(value).strip())
+    except (TypeError, ValueError):
+        wait = default
+    return max(1.0, min(cap, wait))
+
+
+def _request(url, tries=5):
+    global _REQUESTS
     last = None
     for attempt in range(tries):
-        req = urllib.request.Request(
-            url,
-            headers={
-                "Accept": "application/json",
-                "User-Agent": UA,
-                "Referer": BASE + "/",
-                "Accept-Language": "de-DE,de;q=0.9",
-            },
-        )
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": UA,
+            "Referer": BASE + "/",
+            "Accept-Language": "de-DE,de;q=0.9",
+        }
         try:
+            headers["X-Map-Token"] = _map_token()
+        except RuntimeError as exc:
+            last = exc
+            time.sleep(2.0 * (attempt + 1))
+            continue
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            _REQUESTS += 1
             with urllib.request.urlopen(req, timeout=20) as r:
+                if r.headers.get("X-Map-Token-Renew"):
+                    _MAP_TOKEN["token"] = ""
                 return json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             last = e
-            if e.code in (429, 500, 502, 503, 504):
+            if e.code in (401, 403):
+                # expired/invalid token - fetch a fresh one and try again
+                _MAP_TOKEN["token"] = ""
+                continue
+            if e.code == 429:
+                # Token present but too many requests: wait exactly as long as
+                # the server asks, then resume this request. Aborting the whole
+                # sweep here is what used to cost days of live data.
+                time.sleep(_retry_after(e.headers.get("Retry-After")))
+                continue
+            if e.code in (500, 502, 503, 504):
                 time.sleep(1.5 * (attempt + 1))
                 continue
             raise
@@ -146,18 +213,30 @@ def fetch_markers(sw, ne, types, zoom=QUERY_ZOOM):
 
 def sweep(sw, ne, types, depth=0):
     """Return a flat list of report dicts, subdividing wherever the server
-    collapses several reports into one cluster marker."""
+    collapses several reports into one cluster marker.
+
+    Subdivision happens once per box, not once per cluster: a box with eight
+    cluster markers used to re-request all four children eight times, which
+    tripled or quadrupled the request count for no gain (and helped push the
+    API into its rate limit).
+    """
     if ne[0] - sw[0] <= 0 or ne[1] - sw[1] <= 0:
         return []
 
-    out = []
-    for poi in fetch_markers(sw, ne, types):
+    pois = fetch_markers(sw, ne, types)
+    singles, clusters = [], []
+    for poi in pois:
         if int(poi.get("type", 0)) == 1000:
-            width = ne[0] - sw[0]
-            height = ne[1] - sw[1]
-            if depth >= MAX_DEPTH or min(width, height) <= MIN_CELL_DEG:
-                out.append(poi)  # keep the aggregate, flagged by caller
-                continue
+            clusters.append(poi)
+        else:
+            singles.append(poi)
+    out = singles
+    if clusters:
+        width = ne[0] - sw[0]
+        height = ne[1] - sw[1]
+        if depth >= MAX_DEPTH or min(width, height) <= MIN_CELL_DEG:
+            out = out + clusters  # keep the aggregate, flagged by caller
+        else:
             mid_lat = (sw[0] + ne[0]) / 2.0
             mid_lng = (sw[1] + ne[1]) / 2.0
             for a in (sw[0], mid_lat):
@@ -170,29 +249,56 @@ def sweep(sw, ne, types, depth=0):
                             depth + 1,
                         )
                     )
-                    time.sleep(REQUEST_DELAY)
-        else:
-            out.append(poi)
     time.sleep(REQUEST_DELAY)
     return out
 
 
 def sweep_bbox(bbox, types):
-    """Sweep a box of any size, tile by tile, so the API never sees too much."""
+    """Sweep a box of any size, tile by tile, so the API never sees too much.
+
+    A tile that still fails after the retries is reported and skipped: the
+    remaining tiles are still stored, and the caller's 50 % guard keeps the
+    archive untouched when too much is missing. One bad tile must not throw
+    away the whole sweep again.
+    """
     sw_lat, sw_lng, ne_lat, ne_lng = bbox
     d_lat = ne_lat - sw_lat
     d_lng = ne_lng - sw_lng
     rows = max(1, int(math.ceil(d_lat / MAX_TILE_LAT - 1e-9))) if d_lat > 0 else 1
     cols = max(1, int(math.ceil(d_lng / MAX_TILE_LNG - 1e-9))) if d_lng > 0 else 1
     out = []
+    failed = 0
     for i in range(rows):
         a0 = sw_lat + d_lat * i / rows
         a1 = sw_lat + d_lat * (i + 1) / rows
         for j in range(cols):
             b0 = sw_lng + d_lng * j / cols
             b1 = sw_lng + d_lng * (j + 1) / cols
-            out.extend(sweep((a0, b0), (a1, b1), types))
-    return out
+            try:
+                out.extend(sweep((a0, b0), (a1, b1), types))
+            except Exception as exc:  # noqa: BLE001 - keep the other tiles
+                failed += 1
+                print(f"  Kartenkachel {i + 1}/{rows},{j + 1}/{cols}: "
+                      f"FEHLGESCHLAGEN ({exc})")
+    if failed:
+        print(f"  {failed} von {rows * cols} Kartenkacheln fehlgeschlagen")
+    # A single report next to a cluster can come back both at the parent and
+    # again inside the subdivided child. One sweep, one report: duplicates
+    # used to inflate the "x times reported" counter.
+    unique, seen = [], set()
+    for poi in out:
+        if int(poi.get("type", 0)) == 1000:
+            key = ("cluster", round(float(poi.get("lat", 0)), 5),
+                   round(float(poi.get("lng", 0)), 5))
+        else:
+            key = poi.get("id") or (
+                "anon", round(float(poi.get("lat", 0)), 5),
+                round(float(poi.get("lng", 0)), 5), poi.get("type"))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(poi)
+    return unique
 
 
 # --------------------------------------------------------------------------- #
@@ -896,16 +1002,28 @@ def store_fixed_feed(conn, bbox):
             lat, lng = float(poi["lat"]), float(poi["lng"])
         except (KeyError, TypeError, ValueError):
             continue
-        if _find_place(conn, "fixed", lat, lng):
+        addr = poi.get("address") or {}
+        info = poi.get("info") or {}
+        art = (info.get("kind") or "").strip() or "Fester Blitzer"
+        existing = _find_place(conn, "fixed", lat, lng)
+        if existing:
+            if existing.startswith(FEED_URL_PREFIX):
+                # The same camera, possibly under a new map key: refresh the
+                # archived feed row instead of adding a duplicate. Page rows
+                # are left alone - their detail URL and month history matter.
+                conn.execute(
+                    "UPDATE webspots SET city=?, street=?, vmax=?, lat=?, lng=?, "
+                    "scraped_at=?, art=?, active=1 WHERE url=?",
+                    (addr.get("city") or "", addr.get("street") or "",
+                     _int(poi.get("vmax")), round(lat, 6), round(lng, 6),
+                     now_iso, art, existing),
+                )
             continue
         key = poi.get("key") or poi.get("id") or f"{lat:.5f},{lng:.5f}"
         url = f"{FEED_URL_PREFIX}{key}"
         exists = conn.execute(
             "SELECT 1 FROM webspots WHERE url=?", (url,)
         ).fetchone()
-        addr = poi.get("address") or {}
-        info = poi.get("info") or {}
-        art = (info.get("kind") or "").strip() or "Fester Blitzer"
         conn.execute(
             """
             INSERT INTO webspots (url, ort, city, street, vmax, days, last_month,
@@ -1042,7 +1160,8 @@ def run_once(conn, bbox, types, label=""):
     conn.commit()
 
     stamp = now.strftime("%H:%M:%S")
-    print(f"[{stamp}] {label}sweep: {fresh} report(s) stored")
+    print(f"[{stamp}] {label}sweep: {fresh} report(s) stored "
+          f"({_REQUESTS} API request(s))")
     return fresh
 
 
@@ -1225,19 +1344,25 @@ def merge_webspots(conn, live_sites):
             live.setdefault("kind", "mobile")
             live.setdefault("active", True)
             live.setdefault("ort", "")
-            live.setdefault("live", True)
-            live.setdefault("live_at", live.get("last_seen") or "")
+            live.setdefault("live", False)
+            live.setdefault(
+                "live_at",
+                (live.get("last_seen") or "") if live.get("live") else "",
+            )
             leftovers.append(live)
             continue
         target["reports"] += live["reports"]
         target["distinct_reports"] += live["distinct_reports"]
-        target["live"] = True
-        # reported in the feed right now -> it is there, even if the town page
-        # dropped it. The DB row keeps active=0; the payload shows it as live.
-        target["active"] = True
-        target["live_at"] = max(
-            target.get("live_at") or "", live.get("live_at") or ""
-        )
+        if live.get("live"):
+            # reported in the feed right now -> it is there, even if the town
+            # page dropped it. The DB row keeps active=0; the payload shows it
+            # as live. An *older* feed sighting is still evidence, but must not
+            # keep a spot looking live for days after the feed stopped.
+            target["live"] = True
+            target["active"] = True
+            target["live_at"] = max(
+                target.get("live_at") or "", live.get("live_at") or ""
+            )
         target["days"] = max(target["days"], live["days"])
 
     merged = web + leftovers
